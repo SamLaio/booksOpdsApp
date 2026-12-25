@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="download_channel">書籍下載</string>
+    <string name="download_active">正在下載書籍</string>
+    <string name="download_cancel">取消目前下載</string>
+    <string name="download_cancelled">已取消下載</string>
+    <string name="download_queued">已加入下載</string>
+    <string name="download_duplicate">此書籍連結已在下載佇列中</string>
+    <string name="download_done">下載完成：%1$s</string>
+    <string name="download_invalid">下載連結無效，請檢查書庫提供的網址</string>
+    <string name="download_start_failed">無法啟動下載，請回到應用程式重試</string>
+    <string name="download_http_failed">伺服器無法提供書籍（HTTP %1$d）</string>
+    <string name="download_html_failed">伺服器回傳網頁，請檢查登入狀態與下載權限</string>
+    <string name="download_network_failed">下載失敗，請檢查網路或書籍連結</string>
+    <string name="download_access_failed">無法寫入下載資料夾，請確認權限或重新選擇資料夾</string>
+    <string name="download_write_failed">無法儲存書籍，請檢查剩餘空間及下載資料夾的寫入權限</string>
+</resources>

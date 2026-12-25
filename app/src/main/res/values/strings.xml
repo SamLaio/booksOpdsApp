@@ -2,4 +2,12 @@
 <resources>
     <string name="import_profiles">匯入</string>
     <string name="export_profiles">匯出</string>
+    <string name="save_profile_failed">無法儲存 OPDS 設定，請重試。</string>
+    <string name="download_book">下載</string>
+    <string name="download_folder">下載位置：%1$s</string>
+    <string name="default_download_folder">系統 Downloads</string>
+    <string name="reset_download_folder">恢復預設</string>
+    <string name="invalid_download_folder">無法寫入下載資料夾，請重新選擇。</string>
+    <string name="download_folder_busy">請等下載完成後再變更下載位置。</string>
+    <string name="storage_permission_required">寫入 Downloads 需要儲存空間權限，也可以自行選擇下載資料夾。</string>
 </resources>

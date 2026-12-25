@@ -1,10 +1,5 @@
 package tw.idv.samliao.opds
 
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -14,6 +9,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
@@ -52,12 +51,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.drawWithContent
@@ -68,6 +65,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
@@ -76,11 +74,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.TextUnitType
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.core.content.ContextCompat
 import androidx.core.content.edit
-import kotlinx.coroutines.launch
 
-private const val PREF_UI = "opds_ui_prefs"
+internal const val PREF_UI = "opds_ui_prefs"
 private const val KEY_DARK_MODE = "dark_mode"
 private const val FONT_DELTA_SP = 2
 
@@ -147,20 +143,34 @@ private fun OpdsApp(
     var inputExpanded by rememberSaveable { mutableStateOf(true) }
     var rememberProfile by rememberSaveable { mutableStateOf(true) }
     var showProfiles by remember { mutableStateOf(false) }
-    var pendingSaveProfile by remember { mutableStateOf(false) }
+    var loadingRoot by rememberSaveable { mutableStateOf(false) }
     var rememberedProfiles by remember { mutableStateOf(loadProfiles(context)) }
     var pendingDeleteProfile by remember { mutableStateOf<SavedOpdsProfile?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSearch by rememberSaveable { mutableStateOf(false) }
-    var showLoadErrorDialog by remember { mutableStateOf(false) }
-    var loadErrorMessage by remember { mutableStateOf("") }
-    val trackedDownloads = remember { mutableMapOf<Long, String>() }
+    val focus = LocalFocusManager.current
     val contentListState = rememberLazyListState()
-    val uiScope = rememberCoroutineScope()
-    BackHandler(enabled = !uiState.loading && uiState.canGoBack) {
-        vm.goBack()
-        uiScope.launch { contentListState.scrollToItem(0) }
+    var visiblePageId by rememberSaveable { mutableStateOf(uiState.pageId) }
+    LaunchedEffect(uiState.pageId) {
+        if (visiblePageId != uiState.pageId) {
+            contentListState.scrollToItem(0)
+            visiblePageId = uiState.pageId
+        }
     }
+    BackHandler(enabled = uiState.loading || uiState.canGoBack) {
+        if (!uiState.loading) vm.goBack()
+    }
+
+    val downloadFolder = rememberDownloadFolder()
+    val download = rememberDownloadAction(uiState, downloadFolder.value) {
+        inputExpanded = true
+    }
+
+    fun persistProfiles(updated: List<SavedOpdsProfile>) {
+        saveProfiles(context, updated)
+        rememberedProfiles = updated
+    }
+
     val exportProfileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -190,8 +200,7 @@ private fun OpdsApp(
             imported.forEach { profile ->
                 merged = upsertProfile(merged, profile)
             }
-            rememberedProfiles = merged
-            saveProfiles(context, merged)
+            persistProfiles(merged)
             imported.size
         }.onSuccess { importedCount ->
             Toast.makeText(context, "已匯入 $importedCount 筆", Toast.LENGTH_SHORT).show()
@@ -200,90 +209,41 @@ private fun OpdsApp(
         }
     }
 
-    LaunchedEffect(uiState.loading, uiState.error, uiState.feedTitle) {
-        if (pendingSaveProfile && !uiState.loading) {
-            if (uiState.error == null && rememberProfile) {
-                val name = uiState.profileName.ifBlank { uiState.feedTitle.ifBlank { uiState.url } }
-                val updated = upsertProfile(
-                    profiles = rememberedProfiles,
-                    profile = SavedOpdsProfile(
-                        name = name,
-                        url = uiState.url,
-                        username = uiState.username,
-                        password = uiState.password
-                    )
-                )
-                rememberedProfiles = updated
-                saveProfiles(context, updated)
-                vm.updateProfileName(name)
-            }
-            pendingSaveProfile = false
-        }
-    }
-    LaunchedEffect(uiState.error) {
-        if (!uiState.error.isNullOrBlank()) {
-            val raw = uiState.error ?: "無法讀取 OPDS"
-            loadErrorMessage = if (
-                raw.contains("failed to connect", ignoreCase = true) ||
-                raw.contains("timeout", ignoreCase = true) ||
-                raw.contains("timed out", ignoreCase = true)
-            ) {
-                "無法連接，請確認連線狀況"
+    LaunchedEffect(uiState.loading, uiState.error, uiState.pageId) {
+        if (loadingRoot && !uiState.loading) {
+            loadingRoot = false
+            if (uiState.error != null || uiState.activeUrl.isBlank()) {
+                inputExpanded = true
             } else {
-                raw
-            }
-            showLoadErrorDialog = true
-        }
-    }
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context, intent: Intent) {
-                if (intent.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
-                val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                if (downloadId <= 0L) return
-                val fileName = trackedDownloads.remove(downloadId) ?: return
-                val dm = ctx.getSystemService(DownloadManager::class.java)
-                val query = DownloadManager.Query().setFilterById(downloadId)
-                dm.query(query).use { cursor ->
-                    if (!cursor.moveToFirst()) return
-                    val statusIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                    if (statusIndex == -1) return
-                    when (cursor.getInt(statusIndex)) {
-                        DownloadManager.STATUS_SUCCESSFUL -> {
-                            cleanupStaleDownloadNotifications(dm, downloadId, fileName)
-                            Toast.makeText(ctx, "下載完成：$fileName", Toast.LENGTH_SHORT).show()
+                inputExpanded = false
+                if (rememberProfile) {
+                    val profile = SavedOpdsProfile(
+                        name = uiState.activeProfileName,
+                        url = uiState.activeUrl,
+                        username = uiState.activeUsername,
+                        password = uiState.activePassword
+                    )
+                    if (uiState.profileName.isBlank()) vm.updateProfileName(profile.name)
+                    runCatching { persistProfiles(upsertProfile(rememberedProfiles, profile)) }
+                        .onFailure {
+                            Toast.makeText(context, R.string.save_profile_failed, Toast.LENGTH_LONG).show()
                         }
-                        DownloadManager.STATUS_FAILED -> {
-                            Toast.makeText(ctx, "下載失敗：$fileName", Toast.LENGTH_SHORT).show()
-                        }
-                    }
                 }
             }
-        }
-        ContextCompat.registerReceiver(
-            context,
-            receiver,
-            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        onDispose {
-            context.unregisterReceiver(receiver)
         }
     }
 
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-            if (uiState.feedTitle.isBlank()) {
+            if (uiState.activeUrl.isBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -295,7 +255,7 @@ private fun OpdsApp(
                             imageVector = if (isDarkMode) Icons.Filled.LightMode else Icons.Filled.DarkMode,
                             contentDescription = "切換日夜模式"
                         )
-                    } 
+                    }
                 }
             } else {
                 Row(
@@ -304,9 +264,8 @@ private fun OpdsApp(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        val fixedName = uiState.profileName.ifBlank { uiState.feedTitle }
                         Text(
-                            text = fixedName,
+                            text = uiState.activeProfileName,
                             style = MaterialTheme.typography.titleLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Clip,
@@ -327,6 +286,7 @@ private fun OpdsApp(
                         }
                     }
                     Button(onClick = {
+                        focus.clearFocus()
                         inputExpanded = !inputExpanded
                         searchQuery = ""
                     }, enabled = !uiState.loading) {
@@ -344,10 +304,7 @@ private fun OpdsApp(
                         }
                     } else {
                         Button(
-                            onClick = {
-                                vm.goBack()
-                                uiScope.launch { contentListState.scrollToItem(0) }
-                            },
+                            onClick = vm::goBack,
                             enabled = !uiState.loading && uiState.canGoBack
                         ) {
                             Icon(
@@ -358,93 +315,107 @@ private fun OpdsApp(
                     }
                 }
             }
-            if (inputExpanded) {
-                OutlinedTextField(
-                    value = uiState.profileName,
-                    onValueChange = vm::updateProfileName,
-                    label = { Text("名稱（記錄用）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = uiState.url,
-                    onValueChange = vm::updateUrl,
-                    label = { Text("OPDS Feed URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = uiState.username,
-                    onValueChange = vm::updateUsername,
-                    label = { Text("帳號（可選）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = uiState.password,
-                    onValueChange = vm::updatePassword,
-                    label = { Text("密碼（可選）") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = rememberProfile,
-                            onCheckedChange = { rememberProfile = it },
+            if (inputExpanded || uiState.activeUrl.isBlank()) {
+                Column(
+                    modifier = Modifier
+                        .weight(3f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = uiState.profileName,
+                        onValueChange = vm::updateProfileName,
+                        label = { Text("名稱（記錄用）") },
+                        singleLine = true,
+                        enabled = !uiState.loading,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = uiState.url,
+                        onValueChange = vm::updateUrl,
+                        label = { Text("OPDS Feed URL") },
+                        singleLine = true,
+                        enabled = !uiState.loading,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = uiState.username,
+                        onValueChange = vm::updateUsername,
+                        label = { Text("帳號（可選）") },
+                        singleLine = true,
+                        enabled = !uiState.loading,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = uiState.password,
+                        onValueChange = vm::updatePassword,
+                        label = { Text("密碼（可選）") },
+                        singleLine = true,
+                        enabled = !uiState.loading,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    DownloadSettings(downloadFolder)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = rememberProfile,
+                                onCheckedChange = { rememberProfile = it },
+                                enabled = !uiState.loading
+                            )
+                            Text("記憶")
+                        }
+                        Button(onClick = {
+                            focus.clearFocus()
+                            loadingRoot = true
+                            vm.loadFeed()
+                        }, enabled = !uiState.loading) {
+                            Icon(
+                                imageVector = Icons.Filled.FolderOpen,
+                                contentDescription = "讀取"
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                focus.clearFocus()
+                                showProfiles = true
+                            },
                             enabled = !uiState.loading
-                        )
-                        Text("記憶")
-                    }
-                    Button(onClick = {
-                        pendingSaveProfile = rememberProfile
-                        vm.loadFeed()
-                        inputExpanded = false
-                    }, enabled = !uiState.loading) {
-                        Icon(
-                            imageVector = Icons.Filled.FolderOpen,
-                            contentDescription = "讀取"
-                        )
-                    }
-                    Button(
-                        onClick = { showProfiles = true },
-                        enabled = !uiState.loading
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.List,
-                            contentDescription = "列表"
-                        )
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.List,
+                                contentDescription = "列表"
+                            )
+                        }
                     }
                 }
             }
 
-            val visibleBooks = uiState.books
-
-            Card(modifier = Modifier.fillMaxWidth().weight(1f)) {
-                Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+            if (uiState.activeUrl.isNotBlank()) {
+                Card(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
                         LazyColumn(
                             state = contentListState,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(visibleBooks) { book ->
+                            items(uiState.books) { book ->
                                 val canNavigate = vm.hasNavigableLink(book)
                                 val canRead = vm.hasReadableLink(book)
                                 BookCard(
                                     book = book,
                                     coverRequest = rememberCoverRequest(
                                         url = vm.resolveCoverUrl(book),
-                                        feedUrl = uiState.url,
-                                        username = uiState.username,
-                                        password = uiState.password
+                                        feedUrl = uiState.activeUrl,
+                                        username = uiState.activeUsername,
+                                        password = uiState.activePassword
                                     ),
                                     canNavigate = canNavigate,
                                     canRead = canRead,
+                                    enabled = !uiState.loading,
                                     onOpen = {
                                         when {
                                             canNavigate -> vm.openBook(book)
@@ -455,67 +426,59 @@ private fun OpdsApp(
                                 HorizontalDivider()
                             }
                         }
+                        LazyListScrollbar(
+                            state = contentListState,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 2.dp)
+                        )
                     }
-                    LazyListScrollbar(
-                        state = contentListState,
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 2.dp)
-                    )
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        vm.goPreviousPage()
-                        uiScope.launch { contentListState.scrollToItem(0) }
-                    },
-                    enabled = !uiState.loading && uiState.canGoPreviousPage,
-                    modifier = Modifier.weight(0.4f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "上頁"
-                    )
-                }
-                Button(
-                    onClick = { showSearch = true },
-                    enabled = !uiState.loading && uiState.canSearch,
-                    modifier = Modifier.weight(0.2f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = "搜索"
-                    )
-                }
-                Button(
-                    onClick = {
-                        vm.goNextPage()
-                        uiScope.launch { contentListState.scrollToItem(0) }
-                    },
-                    enabled = !uiState.loading && uiState.canGoNextPage,
-                    modifier = Modifier.weight(0.4f)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                        contentDescription = "下頁"
-                    )
-                }
-            }
-
-            if (uiState.loading) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
+                    Button(
+                        onClick = vm::goPreviousPage,
+                        enabled = !uiState.loading && uiState.canGoPreviousPage,
+                        modifier = Modifier.weight(0.4f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "上頁"
+                        )
+                    }
+                    Button(
+                        onClick = { showSearch = true },
+                        enabled = !uiState.loading && uiState.canSearch,
+                        modifier = Modifier.weight(0.2f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "搜索"
+                        )
+                    }
+                    Button(
+                        onClick = vm::goNextPage,
+                        enabled = !uiState.loading && uiState.canGoNextPage,
+                        modifier = Modifier.weight(0.4f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "下頁"
+                        )
+                    }
                 }
             }
         }
+        if (uiState.loading) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator()
+            }
         }
     }
 
@@ -526,23 +489,14 @@ private fun OpdsApp(
             onClear = { searchQuery = "" },
             onSearch = {
                 vm.searchInOpds(searchQuery)
-                uiScope.launch { contentListState.scrollToItem(0) }
                 showSearch = false
             },
             onDismiss = { showSearch = false }
         )
     }
 
-    if (showLoadErrorDialog) {
-        LoadErrorDialog(
-            message = loadErrorMessage,
-            onConfirm = {
-                showLoadErrorDialog = false
-                searchQuery = ""
-                inputExpanded = true
-                vm.returnToHomeAfterError()
-            }
-        )
+    uiState.error?.let { message ->
+        LoadErrorDialog(message = message, onConfirm = vm::dismissError)
     }
 
     if (vm.isDebugPopupEnabled()) {
@@ -585,9 +539,11 @@ private fun OpdsApp(
                 val updated = rememberedProfiles.filterNot {
                     it.name.equals(target.name, ignoreCase = true)
                 }
-                rememberedProfiles = updated
-                saveProfiles(context, updated)
-                pendingDeleteProfile = null
+                runCatching { persistProfiles(updated) }
+                    .onSuccess { pendingDeleteProfile = null }
+                    .onFailure {
+                        Toast.makeText(context, R.string.save_profile_failed, Toast.LENGTH_LONG).show()
+                    }
             },
             onDismiss = { pendingDeleteProfile = null }
         )
@@ -597,9 +553,9 @@ private fun OpdsApp(
         val actionLinks = vm.resolveReadableLinks(book)
         val coverRequest = rememberCoverRequest(
             url = vm.resolveCoverUrl(book),
-            feedUrl = uiState.url,
-            username = uiState.username,
-            password = uiState.password
+            feedUrl = uiState.activeUrl,
+            username = uiState.activeUsername,
+            password = uiState.activePassword
         )
         BookDetailDialog(
             book = book,
@@ -607,15 +563,7 @@ private fun OpdsApp(
             coverRequest = coverRequest,
             onActionClick = { action ->
                 vm.showDebugMessage(vm.buildDownloadDebugMessage(action))
-                val enqueued = enqueueBookDownload(
-                    context = context,
-                    action = action,
-                    username = uiState.username,
-                    password = uiState.password
-                )
-                if (enqueued.isNew) {
-                    trackedDownloads[enqueued.id] = enqueued.fileName
-                }
+                download(action)
                 selectedBook = null
             },
             onDismiss = { selectedBook = null }
@@ -667,34 +615,5 @@ private fun LazyListScrollbar(
                 )
             }
     ) {
-    }
-}
-
-private fun cleanupStaleDownloadNotifications(
-    dm: DownloadManager,
-    completedId: Long,
-    fileName: String
-) {
-    val query = DownloadManager.Query().setFilterByStatus(
-        DownloadManager.STATUS_PENDING or
-            DownloadManager.STATUS_PAUSED or
-            DownloadManager.STATUS_RUNNING
-    )
-    val staleIds = mutableListOf<Long>()
-    dm.query(query).use { cursor ->
-        val idIndex = cursor.getColumnIndex(DownloadManager.COLUMN_ID)
-        val titleIndex = cursor.getColumnIndex(DownloadManager.COLUMN_TITLE)
-        if (idIndex == -1 || titleIndex == -1) return
-        while (cursor.moveToNext()) {
-            val id = cursor.getLong(idIndex)
-            if (id == completedId) continue
-            val title = cursor.getString(titleIndex).orEmpty()
-            if (title == fileName) {
-                staleIds += id
-            }
-        }
-    }
-    if (staleIds.isNotEmpty()) {
-        dm.remove(*staleIds.toLongArray())
     }
 }

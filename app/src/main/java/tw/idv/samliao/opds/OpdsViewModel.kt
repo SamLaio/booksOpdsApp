@@ -2,16 +2,23 @@ package tw.idv.samliao.opds
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 data class OpdsUiState(
     val profileName: String = "",
     val url: String = "",
     val username: String = "",
     val password: String = "",
+    val activeUrl: String = "",
+    val activeUsername: String = "",
+    val activePassword: String = "",
+    val activeProfileName: String = "",
+    val pageId: Long = 0,
     val loading: Boolean = false,
     val feedTitle: String = "",
     val books: List<OpdsBook> = emptyList(),
@@ -42,7 +49,7 @@ class OpdsViewModel(
     val uiState: StateFlow<OpdsUiState> = _uiState.asStateFlow()
     private data class HistoryEntry(val url: String, val contextLabel: String)
     private val urlHistory = ArrayDeque<HistoryEntry>()
-    private var lastRootUrl: String? = null
+    private enum class Navigation { ROOT, PUSH, BACK, PAGE }
 
     fun updateUrl(newUrl: String) {
         _uiState.value = _uiState.value.copy(url = newUrl)
@@ -61,25 +68,10 @@ class OpdsViewModel(
     }
 
     fun loadFeed() {
-        val state = _uiState.value
-        val targetUrl = state.url.trim()
-        if (targetUrl.isBlank()) {
-            _uiState.value = _uiState.value.copy(error = "請輸入 OPDS URL")
-            return
+        val targetUrl = _uiState.value.url.trim()
+        navigate(Navigation.ROOT, "", "讀取 Feed") {
+            targetUrl.ifBlank { throw FeedException("請輸入 OPDS URL") }
         }
-        if (!targetUrl.equals(lastRootUrl, ignoreCase = true)) {
-            lastRootUrl = targetUrl
-        }
-        urlHistory.clear()
-        navigator.reset()
-        showUrlChangeDebug("讀取 Feed", targetUrl)
-        loadFeedInternal(
-            targetUrl = targetUrl,
-            username = state.username,
-            password = state.password,
-            contextLabel = "",
-            updateInputUrl = true
-        )
     }
 
     fun showDebugMessage(message: String) {
@@ -96,128 +88,76 @@ class OpdsViewModel(
 
     fun openBook(book: OpdsBook) {
         val navLink = navigator.pickNavigationLink(book) ?: return
-        val targetUrl = navigator.resolveFromCurrentOrFallback(_uiState.value.url.trim(), navLink.href)
-        if (targetUrl.isBlank()) {
-            _uiState.value = _uiState.value.copy(error = "無法解析子節點 URL")
-            return
+        navigate(Navigation.PUSH, book.title, "開啟子節點：${book.title}") {
+            navigator.resolveFromCurrent(navLink.href).ifBlank { throw FeedException("無法解析子節點 URL") }
         }
-        urlHistory.addLast(HistoryEntry(_uiState.value.url.trim(), _uiState.value.contextLabel))
-        showUrlChangeDebug("開啟子節點：${book.title}", targetUrl)
-        loadFeedInternal(
-            targetUrl = targetUrl,
-            username = _uiState.value.username,
-            password = _uiState.value.password,
-            contextLabel = book.title,
-            updateInputUrl = false
-        )
     }
 
     fun goBack() {
-        if (urlHistory.isEmpty()) return
-        val previous = urlHistory.removeLast()
-        showUrlChangeDebug("返回上一層", previous.url)
-        loadFeedInternal(
-            targetUrl = previous.url,
-            username = _uiState.value.username,
-            password = _uiState.value.password,
-            contextLabel = previous.contextLabel,
-            updateInputUrl = false
-        )
+        val previous = urlHistory.lastOrNull() ?: return
+        navigate(Navigation.BACK, previous.contextLabel, "返回上一層") { previous.url }
     }
 
     fun goNextPage() {
-        val next = navigator.resolveFeedLinkUrl("next", _uiState.value.url.trim()) ?: return
-        showUrlChangeDebug("前往下一頁", next)
-        loadFeedInternal(
-            targetUrl = next,
-            username = _uiState.value.username,
-            password = _uiState.value.password,
-            contextLabel = _uiState.value.contextLabel,
-            updateInputUrl = false
-        )
+        val next = navigator.resolveFeedLinkUrl("next") ?: return
+        navigate(Navigation.PAGE, _uiState.value.contextLabel, "前往下一頁") { next }
     }
 
     fun goPreviousPage() {
-        val prev = navigator.resolveFeedLinkUrl("previous", _uiState.value.url.trim())
-            ?: navigator.resolveFeedLinkUrl("prev", _uiState.value.url.trim())
-            ?: return
-        showUrlChangeDebug("前往上一頁", prev)
-        loadFeedInternal(
-            targetUrl = prev,
-            username = _uiState.value.username,
-            password = _uiState.value.password,
-            contextLabel = _uiState.value.contextLabel,
-            updateInputUrl = false
-        )
+        val prev = navigator.resolveFeedLinkUrl("previous") ?: navigator.resolveFeedLinkUrl("prev") ?: return
+        navigate(Navigation.PAGE, _uiState.value.contextLabel, "前往上一頁") { prev }
     }
 
     fun searchInOpds(query: String) {
         val trimmed = query.trim()
-        if (trimmed.isBlank()) {
-            _uiState.value = _uiState.value.copy(error = "請輸入搜尋關鍵字")
-            return
-        }
-        viewModelScope.launch {
-            val username = _uiState.value.username
-            val password = _uiState.value.password
-            runCatching {
-                navigator.resolveSearchUrl(
-                    query = trimmed,
-                    fallbackUrl = _uiState.value.url.trim(),
-                    username = username,
-                    password = password,
-                    fetchText = repository::fetchText
-                )
-            }.onSuccess { searchUrl ->
-                if (searchUrl.isNullOrBlank()) {
-                    _uiState.value = _uiState.value.copy(error = "此 OPDS 不支援搜尋")
-                    return@onSuccess
-                }
-                urlHistory.addLast(HistoryEntry(_uiState.value.url.trim(), _uiState.value.contextLabel))
-                showUrlChangeDebug("搜尋：$trimmed", searchUrl)
-                loadFeedInternal(
-                    targetUrl = searchUrl,
-                    username = username,
-                    password = password,
-                    contextLabel = "搜尋: $trimmed",
-                    updateInputUrl = false
-                )
-            }.onFailure { ex ->
-                _uiState.value = _uiState.value.copy(error = ex.message ?: "搜尋失敗")
-            }
+        val state = _uiState.value
+        navigate(Navigation.PUSH, "搜尋: $trimmed", "搜尋：$trimmed") {
+            if (trimmed.isBlank()) throw FeedException("請輸入搜尋關鍵字")
+            navigator.resolveSearchUrl(trimmed) { url ->
+                repository.fetchText(url, state.activeUrl, state.activeUsername, state.activePassword)
+            } ?: throw FeedException("此 OPDS 不支援搜尋")
         }
     }
 
-    fun returnToHomeAfterError() {
-        urlHistory.clear()
-        navigator.reset()
-        _uiState.value = _uiState.value.copy(
-            feedTitle = "",
-            books = emptyList(),
-            error = null,
-            canGoBack = false,
-            canGoNextPage = false,
-            canGoPreviousPage = false,
-            canSearch = false,
-            contextLabel = ""
-        )
+    fun dismissError() {
+        _uiState.value = _uiState.value.copy(error = null)
     }
 
-    private fun loadFeedInternal(
-        targetUrl: String,
-        username: String,
-        password: String,
+    private fun navigate(
+        navigation: Navigation,
         contextLabel: String,
-        updateInputUrl: Boolean
+        reason: String,
+        resolveUrl: suspend () -> String
     ) {
+        val state = _uiState.value
+        if (state.loading) return
+        _uiState.value = state.copy(loading = true, error = null)
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(loading = true, error = null)
-            runCatching {
-                repository.loadFeed(targetUrl, username, password)
-            }.onSuccess { feed ->
+            try {
+                val targetUrl = resolveUrl()
+                val isRoot = navigation == Navigation.ROOT
+                val rootUrl = if (isRoot) targetUrl else state.activeUrl
+                val username = if (isRoot) state.username else state.activeUsername
+                val password = if (isRoot) state.password else state.activePassword
+                showUrlChangeDebug(reason, targetUrl)
+                val feed = repository.loadFeed(targetUrl, rootUrl, username, password)
+                when (navigation) {
+                    Navigation.ROOT -> urlHistory.clear()
+                    Navigation.PUSH -> urlHistory.addLast(HistoryEntry(navigator.currentFeedUrl, state.contextLabel))
+                    Navigation.BACK -> urlHistory.removeLast()
+                    Navigation.PAGE -> Unit
+                }
                 navigator.updateFeedContext(targetUrl, feed.links)
-                _uiState.value = _uiState.value.copy(
-                    url = if (updateInputUrl) targetUrl else _uiState.value.url,
+                val latest = _uiState.value
+                _uiState.value = latest.copy(
+                    url = if (isRoot && latest.url == state.url) targetUrl else latest.url,
+                    activeUrl = rootUrl,
+                    activeUsername = username,
+                    activePassword = password,
+                    activeProfileName = if (isRoot) {
+                        state.profileName.ifBlank { feed.title.ifBlank { rootUrl } }
+                    } else state.activeProfileName,
+                    pageId = state.pageId + 1,
                     loading = false,
                     feedTitle = feed.title,
                     books = feed.books,
@@ -228,11 +168,15 @@ class OpdsViewModel(
                     canSearch = navigator.hasFeedSearch(),
                     contextLabel = contextLabel
                 )
-            }.onFailure { ex ->
-                _uiState.value = _uiState.value.copy(
-                    loading = false,
-                    error = ex.message ?: "讀取失敗"
-                )
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                val message = when (ex) {
+                    is FeedException -> ex.message
+                    is IOException -> "無法連接，請確認連線狀況"
+                    else -> "讀取失敗，請確認 OPDS 內容"
+                }
+                _uiState.value = _uiState.value.copy(loading = false, error = message)
             }
         }
     }
@@ -241,7 +185,7 @@ class OpdsViewModel(
     fun hasReadableLink(book: OpdsBook): Boolean = navigator.pickReadableLinks(book).isNotEmpty()
     fun resolveReadableLinks(book: OpdsBook): List<BookActionLink> {
         return navigator.pickReadableLinks(book).mapNotNull { link ->
-            val url = navigator.resolveFromCurrentOrFallback(_uiState.value.url.trim(), link.href).ifBlank { return@mapNotNull null }
+            val url = navigator.resolveFromCurrent(link.href).ifBlank { return@mapNotNull null }
             val extensionHint = bestExtensionHint(link.type, url)
             val label = when {
                 extensionHint.isNotBlank() -> "下載 ${extensionHint.uppercase()}"
@@ -273,7 +217,7 @@ class OpdsViewModel(
 
     private fun showUrlChangeDebug(reason: String, targetUrl: String) {
         if (!DEBUG_POPUP_ENABLED) return
-        val current = _uiState.value.url.trim().ifBlank { "(空)" }
+        val current = navigator.currentFeedUrl.ifBlank { "(空)" }
         val next = targetUrl.ifBlank { "(空)" }
         showDebugMessage(
             buildString {
@@ -334,6 +278,6 @@ class OpdsViewModel(
 
     fun resolveCoverUrl(book: OpdsBook): String? {
         val coverLink = navigator.pickCoverLink(book) ?: return null
-        return navigator.resolveFromCurrentOrFallback(_uiState.value.url.trim(), coverLink.href).ifBlank { null }
+        return navigator.resolveFromCurrent(coverLink.href).ifBlank { null }
     }
 }

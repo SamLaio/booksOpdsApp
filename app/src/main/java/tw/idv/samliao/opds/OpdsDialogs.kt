@@ -69,7 +69,9 @@ fun SearchDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onClear) { Icon(Icons.Filled.Clear, contentDescription = "清除") }
-                Button(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "搜索") }
+                Button(onClick = onSearch, enabled = query.isNotBlank()) {
+                    Icon(Icons.Filled.Search, contentDescription = "搜索")
+                }
             }
         }
     )
@@ -81,7 +83,7 @@ fun LoadErrorDialog(
     onConfirm: () -> Unit
 ) {
     AlertDialog(
-        onDismissRequest = {},
+        onDismissRequest = onConfirm,
         title = { Text("讀取失敗") },
         text = { Text("無法讀取 OPDS。\n$message") },
         confirmButton = {
@@ -260,11 +262,17 @@ fun BookDetailDialog(
                         }
                     }
                     Text("${book.title} - ${book.author}", style = bodyStyle)
-                    if (book.summary.isNotBlank()) {
-                        Text(book.summary, style = bodyStyle)
-                    }
                     if (actionLinks.isEmpty()) {
                         Text("沒有可下載的書籍連結", style = bodyStyle)
+                    }
+                    actionLinks.forEach { action ->
+                        Button(onClick = { onActionClick(action) }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Filled.Download, contentDescription = stringResource(R.string.download_book))
+                            Text(actionTypeLabel(action), modifier = Modifier.padding(start = 8.dp))
+                        }
+                    }
+                    if (book.summary.isNotBlank()) {
+                        Text(book.summary, style = bodyStyle)
                     }
                 }
 
@@ -274,11 +282,6 @@ fun BookDetailDialog(
                 ) {
                     Button(onClick = onDismiss) {
                         Icon(Icons.Filled.Close, contentDescription = "關閉")
-                    }
-                    actionLinks.take(2).forEach { action ->
-                        Button(onClick = { onActionClick(action) }) {
-                            Text(actionTypeLabel(action))
-                        }
                     }
                 }
             }

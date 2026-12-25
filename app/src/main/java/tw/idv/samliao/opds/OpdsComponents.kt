@@ -35,9 +35,10 @@ fun BookCard(
     coverRequest: ImageRequest?,
     canNavigate: Boolean,
     canRead: Boolean,
+    enabled: Boolean,
     onOpen: () -> Unit
 ) {
-    val canOpen = canNavigate || canRead
+    val canOpen = enabled && (canNavigate || canRead)
     val authorStyle = MaterialTheme.typography.bodyMedium.copy(
         fontSize = (MaterialTheme.typography.bodyMedium.fontSize.value + 2).sp
     )

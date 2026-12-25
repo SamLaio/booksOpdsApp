@@ -1,123 +1,141 @@
 package tw.idv.samliao.opds
 
-import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
-import android.util.Base64
-import android.util.Log
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
-import android.widget.Toast
-import androidx.core.net.toUri
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.Call
+import okhttp3.ResponseBody
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.net.URLDecoder
-import java.util.concurrent.ConcurrentHashMap
 
-data class EnqueuedDownload(
-    val id: Long,
-    val fileName: String,
-    val isNew: Boolean
-)
-
-private const val DOWNLOAD_LOG_TAG = "BooksOpdsDownload"
-
-fun enqueueBookDownload(
-    context: Context,
+internal fun Context.downloadBook(
+    call: Call,
     action: OpdsViewModel.BookActionLink,
-    username: String,
-    password: String
-): EnqueuedDownload {
-    val normalizedUrl = normalizeDownloadUrl(action.url)
-    val fileName = resolveServerFileName(
-        url = normalizedUrl,
-        username = username,
-        password = password
-    ) ?: buildFallbackFileName(action, normalizedUrl)
-    val dedupeKey = buildDedupeKey(normalizedUrl, fileName)
-    Log.d(
-        DOWNLOAD_LOG_TAG,
-        "request key=$dedupeKey mime=${action.mimeType} extHint=${action.extensionHint}"
-    )
-    if (!acquireEnqueueLock(dedupeKey)) {
-        Log.d(DOWNLOAD_LOG_TAG, "blocked_by_lock key=$dedupeKey")
-        Toast.makeText(context, "此檔案下載請求處理中：$fileName", Toast.LENGTH_SHORT).show()
-        return EnqueuedDownload(
-            id = -1L,
-            fileName = fileName,
-            isNew = false
-        )
+    treeUri: Uri?
+): String = call.execute().use { response ->
+    if (!response.isSuccessful || response.code == 206) {
+        return@use getString(R.string.download_http_failed, response.code)
     }
-
-    val request = DownloadManager.Request(normalizedUrl.toUri())
-        .setTitle(fileName)
-        .setDescription("下載中")
-        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_ONLY_COMPLETION)
-        .setAllowedOverMetered(true)
-        .setAllowedOverRoaming(true)
-
-    val finalMimeType = resolveDownloadMimeType(action.mimeType, action.extensionHint)
-    if (finalMimeType.isNotBlank()) {
-        request.setMimeType(finalMimeType)
+    val body = response.body ?: throw IOException()
+    val responseType = body.contentType()?.toString()?.substringBefore(';')?.trim()?.lowercase()
+    val expectedType = action.mimeType.substringBefore(';').trim().lowercase()
+    if (responseType in setOf("text/html", "application/xhtml+xml") && responseType != expectedType) {
+        return@use getString(R.string.download_html_failed)
     }
-
-    request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-
-    if (username.isNotBlank()) {
-        val token = Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
-        request.addRequestHeader("Authorization", "Basic $token")
-    }
-
-    val dm = context.getSystemService(DownloadManager::class.java)
-    val removed = removeDuplicateActiveDownloads(dm, normalizedUrl, fileName)
-    if (removed.isNotEmpty()) {
-        Log.d(DOWNLOAD_LOG_TAG, "removed_active_duplicates ids=${removed.joinToString(",")} file=$fileName")
-    }
-    val downloadId = dm.enqueue(request)
-    Log.d(DOWNLOAD_LOG_TAG, "enqueued id=$downloadId file=$fileName")
-    Toast.makeText(context, "已加入下載：$fileName", Toast.LENGTH_SHORT).show()
-    return EnqueuedDownload(
-        id = downloadId,
-        fileName = fileName,
-        isNew = true
-    )
-}
-
-private fun removeDuplicateActiveDownloads(
-    dm: DownloadManager,
-    normalizedUrl: String,
-    fileName: String
-): List<Long> {
-    val query = DownloadManager.Query().setFilterByStatus(
-        DownloadManager.STATUS_PENDING or
-            DownloadManager.STATUS_PAUSED or
-            DownloadManager.STATUS_RUNNING
-    )
-    val duplicateIds = mutableListOf<Long>()
-    dm.query(query).use { cursor ->
-        val idIndex = cursor.getColumnIndex(DownloadManager.COLUMN_ID)
-        val uriIndex = cursor.getColumnIndex(DownloadManager.COLUMN_URI)
-        val titleIndex = cursor.getColumnIndex(DownloadManager.COLUMN_TITLE)
-        if (idIndex == -1 || uriIndex == -1 || titleIndex == -1) return emptyList()
-        while (cursor.moveToNext()) {
-            val id = cursor.getLong(idIndex)
-            val uri = cursor.getString(uriIndex).orEmpty()
-            val title = cursor.getString(titleIndex).orEmpty()
-            if (uri == normalizedUrl || title == fileName) {
-                duplicateIds += id
-            }
+    val serverName = response.header("Content-Disposition")
+        ?.let(::extractFileNameFromContentDisposition)
+        ?.let(::sanitizeFileName)
+        ?.ifBlank { null }
+    val name = serverName ?: sanitizeFileName(buildFallbackFileName(action, response.request.url.toString()))
+        .ifBlank { "download" }
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+        ?: resolveDownloadMimeType(expectedType, action.extensionHint)
+            .ifBlank { responseType ?: "application/octet-stream" }
+    try {
+        val savedName = saveBook(treeUri, name, mime) { output ->
+            body.writeBook(output, call)
         }
+        getString(R.string.download_done, savedName)
+    } catch (_: SecurityException) {
+        getString(R.string.download_access_failed)
+    } catch (_: ReadFailure) {
+        getString(R.string.download_network_failed)
+    } catch (_: Exception) {
+        getString(R.string.download_write_failed)
     }
-    if (duplicateIds.isNotEmpty()) {
-        dm.remove(*duplicateIds.toLongArray())
-    }
-    return duplicateIds
 }
 
-private fun normalizeDownloadUrl(rawUrl: String): String {
-    // Keep existing percent-encoding and only normalize raw square brackets.
-    return rawUrl
-        .replace("[", "%5B")
-        .replace("]", "%5D")
+private class ReadFailure : IOException()
+
+private fun ResponseBody.writeBook(output: OutputStream, call: Call) {
+    val input = byteStream()
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    var total = 0L
+    while (!call.isCanceled()) {
+        val count = try {
+            input.read(buffer)
+        } catch (_: IOException) {
+            throw ReadFailure()
+        }
+        if (count < 0) break
+        output.write(buffer, 0, count)
+        total += count
+    }
+    if (call.isCanceled() || total == 0L || (contentLength() >= 0 && total != contentLength())) {
+        throw ReadFailure()
+    }
+}
+
+private fun Context.saveBook(
+    tree: Uri?,
+    name: String,
+    mime: String,
+    write: (OutputStream) -> Unit
+): String {
+    val resolver = contentResolver
+    // 僅寫入新建的檔案，文件提供者與 MediaStore 會處理同名檔案。
+    val uri = (if (tree != null) {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        DocumentsContract.createDocument(resolver, parent, mime, name)
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+    } else {
+        return saveLegacyDownload(name, write)
+    }) ?: throw IOException()
+
+    try {
+        (resolver.openOutputStream(uri) ?: throw IOException()).use(write)
+        if (tree == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            if (resolver.update(uri, values, null, null) != 1) throw IOException()
+        }
+    } catch (failure: Exception) {
+        runCatching {
+            if (tree == null) resolver.delete(uri, null, null)
+            else DocumentsContract.deleteDocument(resolver, uri)
+        }
+        throw failure
+    }
+    return runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull() ?: name
+}
+
+@Suppress("DEPRECATION")
+private fun saveLegacyDownload(name: String, write: (OutputStream) -> Unit): String {
+    val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    if (!folder.isDirectory && !folder.mkdirs()) throw IOException()
+    val base = name.substringBeforeLast('.')
+    val suffix = name.removePrefix(base)
+    var file = File(folder, name)
+    var index = 1
+    while (!file.createNewFile()) {
+        file = File(folder, "$base (${index++})$suffix")
+    }
+    try {
+        file.outputStream().use(write)
+    } catch (failure: Exception) {
+        file.delete()
+        throw failure
+    }
+    return file.name
 }
 
 private fun resolveDownloadMimeType(rawMimeType: String, extensionHint: String): String {
@@ -147,51 +165,6 @@ private fun buildFallbackFileName(
     return "$base.$desiredExt"
 }
 
-private fun resolveServerFileName(
-    url: String,
-    username: String,
-    password: String
-): String? {
-    val fromHead = fetchContentDisposition(url, username, password, "HEAD")
-        ?.let(::extractFileNameFromContentDisposition)
-        ?.let(::sanitizeFileName)
-        ?.ifBlank { null }
-    if (!fromHead.isNullOrBlank()) return fromHead
-
-    val fromGet = fetchContentDisposition(url, username, password, "GET")
-        ?.let(::extractFileNameFromContentDisposition)
-        ?.let(::sanitizeFileName)
-        ?.ifBlank { null }
-    if (fromGet.isNullOrBlank()) {
-        Log.d(DOWNLOAD_LOG_TAG, "server_filename_missing url=$url")
-    }
-    return fromGet
-}
-
-private fun fetchContentDisposition(
-    url: String,
-    username: String,
-    password: String,
-    method: String
-): String? {
-    val connection = (URL(url).openConnection() as? HttpURLConnection) ?: return null
-    return runCatching {
-        connection.requestMethod = method
-        connection.instanceFollowRedirects = true
-        connection.connectTimeout = 10000
-        connection.readTimeout = 10000
-        if (username.isNotBlank()) {
-            val token = Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
-            connection.setRequestProperty("Authorization", "Basic $token")
-        }
-        if (method == "GET") {
-            connection.setRequestProperty("Range", "bytes=0-0")
-        }
-        connection.connect()
-        connection.getHeaderField("Content-Disposition")
-    }.getOrNull().also { connection.disconnect() }
-}
-
 private fun extractFileNameFromContentDisposition(disposition: String): String? {
     if (disposition.isBlank()) return null
 
@@ -202,7 +175,7 @@ private fun extractFileNameFromContentDisposition(disposition: String): String? 
         ?.trim()
         ?.trim('"')
     if (!filenameStar.isNullOrBlank()) {
-        val encodedPart = filenameStar.substringAfter("''", filenameStar)
+        val encodedPart = filenameStar.substringAfterLast('\'').replace("+", "%2B")
         val decoded = runCatching { URLDecoder.decode(encodedPart, Charsets.UTF_8.name()) }.getOrNull()
         if (!decoded.isNullOrBlank()) return decoded
     }
@@ -222,25 +195,6 @@ private fun extractFileNameFromContentDisposition(disposition: String): String? 
 
 private fun sanitizeFileName(name: String): String {
     return name
-        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        .trim()
-}
-
-private val enqueueLocks = ConcurrentHashMap<String, Long>()
-private const val ENQUEUE_LOCK_WINDOW_MS = 10000L
-
-private fun buildDedupeKey(url: String, fileName: String): String = "$url|$fileName"
-
-private fun acquireEnqueueLock(key: String): Boolean {
-    val now = System.currentTimeMillis()
-    val previous = enqueueLocks[key]
-    if (previous != null && now - previous <= ENQUEUE_LOCK_WINDOW_MS) {
-        return false
-    }
-    enqueueLocks[key] = now
-    if (enqueueLocks.size > 256) {
-        val expireBefore = now - ENQUEUE_LOCK_WINDOW_MS
-        enqueueLocks.entries.removeIf { it.value < expireBefore }
-    }
-    return true
+        .replace(Regex("[\\p{Cntrl}\\\\/:*?\"<>|]"), "_")
+        .trim { it.isWhitespace() || it == '.' }
 }

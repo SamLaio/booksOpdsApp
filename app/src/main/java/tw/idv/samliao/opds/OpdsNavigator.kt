@@ -1,31 +1,27 @@
 package tw.idv.samliao.opds
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
-import java.net.URI
 import java.net.URLEncoder
 
 class OpdsNavigator {
-    private var currentFeedUrl: String? = null
+    var currentFeedUrl: String = ""
+        private set
     private var currentFeedLinks: List<OpdsLink> = emptyList()
-
-    fun reset() {
-        currentFeedUrl = null
-        currentFeedLinks = emptyList()
-    }
 
     fun updateFeedContext(url: String, links: List<OpdsLink>) {
         currentFeedUrl = url
         currentFeedLinks = links
     }
 
-    fun resolveFromCurrentOrFallback(fallbackUrl: String, href: String): String {
-        val baseUrl = currentFeedUrl ?: fallbackUrl
-        return resolveUrl(baseUrl, href)
-    }
+    fun resolveFromCurrent(href: String): String = resolveUrl(currentFeedUrl, href)
 
     fun pickNavigationLink(book: OpdsBook): OpdsLink? {
+        if (book.links.any { it.rel.contains("acquisition", ignoreCase = true) && resolveFromCurrent(it.href).isNotBlank() }) {
+            return null
+        }
         return book.links.firstOrNull {
             it.type.contains("application/atom+xml", ignoreCase = true) ||
                 it.rel.contains("subsection", ignoreCase = true) ||
@@ -58,40 +54,33 @@ class OpdsNavigator {
         }
     }
 
-    fun hasFeedRel(rel: String): Boolean {
-        return currentFeedLinks.any { it.rel.contains(rel, ignoreCase = true) }
+    fun hasFeedRel(rel: String): Boolean = resolveFeedLinkUrl(rel) != null
+
+    private fun searchLink(): OpdsLink? = currentFeedLinks.firstOrNull { link ->
+        link.href.isNotBlank() && (link.rel.contains("search", ignoreCase = true) ||
+            link.type.contains("opensearchdescription+xml", ignoreCase = true))
     }
 
-    fun hasFeedSearch(): Boolean {
-        return currentFeedLinks.any { link ->
-            link.rel.contains("search", ignoreCase = true) ||
-                link.type.contains("opensearchdescription+xml", ignoreCase = true)
-        }
-    }
+    fun hasFeedSearch(): Boolean = searchLink() != null
 
-    fun resolveFeedLinkUrl(rel: String, fallbackUrl: String): String? {
+    fun resolveFeedLinkUrl(rel: String): String? {
         val link = currentFeedLinks.firstOrNull { it.rel.contains(rel, ignoreCase = true) } ?: return null
-        val baseUrl = currentFeedUrl ?: fallbackUrl
-        return resolveUrl(baseUrl, link.href).ifBlank { null }
+        return resolveFromCurrent(link.href).ifBlank { null }
     }
 
     suspend fun resolveSearchUrl(
         query: String,
-        fallbackUrl: String,
-        username: String,
-        password: String,
-        fetchText: suspend (String, String, String) -> String
+        fetchText: suspend (String) -> String
     ): String? {
-        val link = currentFeedLinks.firstOrNull { it.rel.contains("search", ignoreCase = true) } ?: return null
-        val baseUrl = currentFeedUrl ?: fallbackUrl
+        val link = searchLink() ?: return null
         val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name()).replace("+", "%20")
         var href = link.href
-        var templateBaseUrl = baseUrl
+        var templateBaseUrl = currentFeedUrl
         if (link.type.contains("opensearchdescription+xml", ignoreCase = true) ||
             href.contains("feed=osd", ignoreCase = true)
         ) {
-            val osdUrl = resolveUrl(baseUrl, href)
-            val osdXml = fetchText(osdUrl, username, password)
+            val osdUrl = resolveFromCurrent(href).ifBlank { return null }
+            val osdXml = fetchText(osdUrl)
             href = findSearchTemplate(osdXml) ?: return null
             templateBaseUrl = osdUrl
         }
@@ -104,7 +93,8 @@ class OpdsNavigator {
     }
 
     private fun resolveUrl(baseUrl: String, href: String): String {
-        return runCatching { URI(baseUrl).resolve(href).toString() }.getOrElse { href }
+        if (href.isBlank()) return ""
+        return baseUrl.toHttpUrlOrNull()?.resolve(href)?.toString().orEmpty()
     }
 
     private fun findSearchTemplate(xml: String): String? {
