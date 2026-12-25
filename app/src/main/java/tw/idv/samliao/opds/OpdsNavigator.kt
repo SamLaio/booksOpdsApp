@@ -98,7 +98,7 @@ class OpdsNavigator {
         for ((name, value) in mapOf("searchTerms" to encodedQuery, "count" to "30", "startIndex" to "0", "startPage" to "1")) {
             href = href.replace("{$name}", value).replace("{$name?}", value)
         }
-        href = href.replace(Regex("\\{[^{}]+\\?}"), "")
+        href = href.replace(Regex("\\{[^{}]+\\?\\}"), "")
         if (href.contains('{') || href.contains('}')) return null
         return resolveUrl(templateBaseUrl, href).ifBlank { null }
     }

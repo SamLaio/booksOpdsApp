@@ -20,8 +20,8 @@ android {
         applicationId = "tw.idv.samliao.opds"
         minSdk = 24
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.1.4"
+        versionCode = 10
+        versionName = "1.1.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

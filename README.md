@@ -4,8 +4,8 @@ BooksOpdsApp 是一個以 Kotlin 與 Jetpack Compose 開發的 Android OPDS 閱�
 
 ## 目前版本
 
-- Version Name: `1.1.4`
-- Version Code: `9`
+- Version Name: `1.1.5`
+- Version Code: `10`
 - Application ID: `tw.idv.samliao.opds`
 - Min SDK: `24`
 - Target SDK: `34`
